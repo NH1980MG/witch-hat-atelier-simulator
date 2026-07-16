@@ -2,6 +2,17 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { SYMBOL_AUDIT, SYMBOL_PATHS } from "./symbol-catalog.mjs?v=20260714-symbol-audit-v5";
 import { RAW_ENERGY_PROFILE, SIGN_PROFILES, SIGIL_PROFILES, composeSpellRecipe } from "./spell-grammar.mjs";
+import { getLocale, t } from "./site-i18n.mjs?v=20260715-i18n-v1";
+import { earthMoundPose } from "./support-geometry.mjs";
+import {
+  canDropGlyph,
+  clampGlyphCenter,
+  cloneActions,
+  resizeGlyphSize,
+  shouldArmLongPress,
+  shouldDeferTouchTool,
+  topmostGlyphIndexAtPoint,
+} from "./symbol-interactions.mjs";
 
 const colors = {
   edge: "#8c6b3f",
@@ -97,6 +108,121 @@ const supportOptions = [
   },
 ];
 
+const englishElementNames = Object.freeze({
+  "Feu": "Fire",
+  "Eau": "Water",
+  "Terre": "Earth",
+  "Vent": "Wind",
+  "Lumiere": "Light",
+  "Cristal": "Crystal",
+  "Aeriforme": "Aeriform",
+  "Vent sous pied": "Wind underfoot",
+  "Repetition": "Repetition",
+  "Colonne": "Column",
+  "Dispersion": "Dispersion",
+  "Levitation": "Levitation",
+  "Traction": "Pull",
+  "Region": "Region",
+  "Convergence": "Convergence",
+  "Collection": "Collection",
+  "Nuage": "Billow",
+  "Crush": "Crush",
+  "Pantin": "Puppet",
+  "Flottement": "Float",
+  "Etirement": "Stretch / Weave",
+  "Spire physique": "Physical coil",
+  "Refroidissement": "Cooling",
+  "Renforcement": "Strengthen",
+  "Cible": "Sights",
+  "Enlacement": "Entwine",
+  "Signe de vent": "Wind sign",
+  "Aeriforme defini": "Defined aeriform",
+  "Rassemblement": "Gathering",
+  "Glaives": "Depth",
+  "Solidification": "Solidification",
+  "Lien": "Link",
+  "Arret": "Bind",
+  "Enveloppe": "Wrap",
+  "Dissimulation": "Concealment",
+  "Reflection": "Reflection",
+  "Diamant": "Diamond",
+  "Fenetre": "Window",
+  "Agrandissement": "Expansion",
+  "Viseur": "Crosshair",
+  "Radial": "Radial",
+  "Projectile": "Bolt",
+  "Pluie": "Rain",
+  "Orbe": "Orb",
+  "Purification": "Purification",
+  "Immobilite": "Stillness",
+  "Projection": "Projection",
+  "Energie brute": "Raw energy",
+  "Aucun": "None",
+});
+
+const englishSigilMeanings = Object.freeze({
+  "Feu": "Fire sigil: animates, heats, and transforms matter.",
+  "Eau": "Water sigil: flows, absorbs, and carries matter.",
+  "Terre": "Earth sigil: anchors, protects, and retains matter.",
+  "Vent": "Wind sigil: moves air and carries aeriform matter.",
+  "Lumiere": "Light sigil: reveals, guides, and illuminates.",
+  "Cristal": "Crystal sigil: hardens, structures, and refracts.",
+  "Aeriforme": "Aeriform sigil: creates or defines air.",
+  "Vent sous pied": "Wind-underfoot sigil: supports, lifts, and propels.",
+  "Repetition": "Repetition sigil: repeats or loops an effect.",
+});
+
+const englishSignRoles = Object.freeze({
+  supply: "Supplies or gathers matter for the spell.",
+  state: "Changes the state or stability of the spell.",
+  form: "Changes the form taken by the magical matter.",
+  motion: "Controls the motion and direction of the effect.",
+  target: "Chooses what the spell targets.",
+  scope: "Controls the area and reach of the effect.",
+  relation: "Creates a relation between the spell and another object.",
+  power: "Adjusts the strength or intensity of the effect.",
+});
+
+function elementDisplayName(elementOrName) {
+  const name = typeof elementOrName === "string" ? elementOrName : elementOrName?.name;
+  return getLocale() === "en" ? englishElementNames[name] || name : name;
+}
+
+function elementCategoryLabel(element) {
+  if (element.kind === "sigil") {
+    return t("symbols.category.sigil");
+  }
+  const categoryKeys = {
+    "Directionnel": "symbols.category.directional",
+    "Semi-directionnel": "symbols.category.semiDirectional",
+    "Non-directionnel": "symbols.category.nonDirectional",
+    "Asymetrique": "symbols.category.asymmetrical",
+  };
+  return t(categoryKeys[element.category] || "symbols.category.sign");
+}
+
+function elementMechanicLabel(element, grammarProfile = null) {
+  if (getLocale() !== "en") {
+    return grammarProfile?.mechanic || element.meaning;
+  }
+  if (element.kind === "sigil") {
+    return englishSigilMeanings[element.name] || "Defines the spell's magical material.";
+  }
+  return englishSignRoles[grammarProfile?.role] || "Modifies how the spell manifests.";
+}
+
+function supportDisplayName(support, short = false) {
+  return t(`support.${support.id}.${short ? "short" : "name"}`);
+}
+
+function supportDisplayTarget(support) {
+  return t(`support.${support.id}.target`);
+}
+
+function supportDisplayHint(support) {
+  return t(`support.${support.id}.hint`);
+}
+
 function supportImageMarkup(id) {
   const drawings = {
     none: `
@@ -131,6 +257,7 @@ function supportImageMarkup(id) {
 }
 
 const labels = {
+  select: "Selection",
   free: "Plume",
   circle: "Sceau",
   ring: "Double anneau",
@@ -178,12 +305,19 @@ const close3dButton = document.querySelector("#close3dButton");
 const symbolToggleButton = document.querySelector("#symbolToggleButton");
 const symbolDrawer = document.querySelector("#symbolDrawer");
 const closeSymbolsButton = document.querySelector("#closeSymbolsButton");
+const placementList = document.querySelector("#placementList");
+const placementToggleButton = document.querySelector("#placementToggleButton");
+const placementDrawer = document.querySelector("#placementDrawer");
+const closePlacementButton = document.querySelector("#closePlacementButton");
+const symbolDragGhost = document.querySelector("#symbolDragGhost");
 const detailsToggleButton = document.querySelector("#detailsToggleButton");
 const detailsDrawer = document.querySelector("#detailsDrawer");
 const closeDetailsButton = document.querySelector("#closeDetailsButton");
 const supportToggleButton = document.querySelector("#supportToggleButton");
 const supportDrawer = document.querySelector("#supportDrawer");
 const closeSupportButton = document.querySelector("#closeSupportButton");
+const shrinkSelectionButton = document.querySelector("#shrinkSelectionButton");
+const growSelectionButton = document.querySelector("#growSelectionButton");
 
 const state = {
   tool: "free",
@@ -208,7 +342,14 @@ const state = {
   activation: null,
   activeSpell: null,
   recognizedSymbol: null,
+  selectedGlyphIndex: null,
+  selectionDrag: null,
+  symbolDrag: null,
+  longPress: null,
+  deferredTouchTool: null,
+  exporting: false,
   animationFrame: 0,
+  undoStack: [],
   redoStack: [],
 };
 
@@ -221,6 +362,7 @@ const threeView = {
   environmentGroup: null,
   environment: null,
   animationFrame: 0,
+  lastRenderAt: 0,
 };
 
 const MIN_CIRCLE_DIAMETER_M = 0.05;
@@ -278,15 +420,20 @@ function currentSupport() {
 
 function supportStatusText() {
   const support = currentSupport();
-  return support.id === "none" ? "Support: aucun lien." : `Support: ${support.name} (${support.effectLabel}).`;
+  return support.id === "none"
+    ? t("status.supportNone")
+    : t("status.supportSelected", { name: supportDisplayName(support) });
 }
 
 function supportStatusLines() {
   const support = currentSupport();
   if (support.id === "none") {
-    return ["Support: aucun lien"];
+    return [t("status.supportNoneShort")];
   }
-  return [`Support: ${support.name}`, `Lien objet: ${support.effectLabel}`];
+  return [
+    t("status.supportLine", { name: supportDisplayName(support) }),
+    t("status.objectLink", { effect: t("support.shoe.effect") }),
+  ];
 }
 
 function primaryElementNameFromModel(model) {
@@ -749,6 +896,9 @@ function pointerCenter(points) {
 }
 
 function beginPanGesture() {
+  cancelLongPress();
+  cancelSelectionDrag(true);
+  state.deferredTouchTool = null;
   state.pointerDown = false;
   state.currentAction = null;
   state.preview = null;
@@ -897,7 +1047,7 @@ function drawGuide(width, height) {
   ctx.font = "700 24px Georgia, serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("parchemin vierge", guideX, guideY);
+  ctx.fillText(t("atelier.blankParchment"), guideX, guideY);
 
   for (let angle = 0; angle < 360; angle += 60) {
     const rad = (angle * Math.PI) / 180;
@@ -1627,8 +1777,8 @@ const THREE_TABLE_SURFACE_Y = 0.024;
 const THREE_PAPER_Y = THREE_TABLE_SURFACE_Y + 0.006;
 const THREE_INK_Y = THREE_PAPER_Y + 0.01;
 const THREE_LOW_EFFECT_Y = THREE_INK_Y + 0.008;
-const THREE_SHOE_PAPER_Y = 0.54;
-const THREE_SHOE_INK_Y = 0.568;
+const THREE_SHOE_PAPER_Y = THREE_TABLE_SURFACE_Y + 0.008;
+const THREE_SHOE_INK_Y = THREE_SHOE_PAPER_Y + 0.008;
 
 const THREE_SURFACE_ESCAPE_SIGNS = new Set([
   "Colonne",
@@ -2581,7 +2731,7 @@ function initThreeView() {
     antialias: true,
     alpha: false,
   });
-  threeView.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  threeView.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   threeView.renderer.outputColorSpace = THREE.SRGBColorSpace;
   threeView.renderer.toneMapping = THREE.ACESFilmicToneMapping;
   threeView.renderer.toneMappingExposure = 1.28;
@@ -2671,7 +2821,7 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
   const shoeMode = supportId === "shoe";
   const inkLift = shoeMode ? THREE_SHOE_INK_Y : THREE_INK_Y;
   if (action.type === "free") {
-    const lift = shoeMode ? (action.seal ? 0.575 : 0.605) : (action.seal ? inkLift + 0.006 : inkLift + 0.014);
+    const lift = action.seal ? inkLift + 0.006 : inkLift + 0.014;
     return [action.points.map((point) => pointToThree(point, bounds, scale, lift))];
   }
 
@@ -2684,7 +2834,7 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
         points.push(pointToThree({
           x: action.cx + Math.cos(angle) * action.radius * factor,
           y: action.cy + Math.sin(angle) * action.radius * factor,
-      }, bounds, scale, shoeMode ? 0.57 : inkLift));
+      }, bounds, scale, inkLift));
       }
       return points;
     });
@@ -2692,8 +2842,8 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
 
   if (action.type === "ray") {
     return [[
-      pointToThree({ x: action.cx, y: action.cy }, bounds, scale, shoeMode ? 0.6 : inkLift + 0.014),
-      pointToThree({ x: action.x, y: action.y }, bounds, scale, shoeMode ? 0.6 : inkLift + 0.014),
+      pointToThree({ x: action.cx, y: action.cy }, bounds, scale, inkLift + 0.014),
+      pointToThree({ x: action.x, y: action.y }, bounds, scale, inkLift + 0.014),
     ]];
   }
 
@@ -2709,7 +2859,7 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
         return pointToThree({
           x: action.x + localX * cos - localY * sin,
           y: action.y + localX * sin + localY * cos,
-        }, bounds, scale, shoeMode ? 0.61 : inkLift + 0.018);
+        }, bounds, scale, inkLift + 0.018);
       }));
     }
     const lines = [];
@@ -2719,14 +2869,14 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
       ring.push(pointToThree({
         x: action.x + Math.cos(angle) * action.size,
         y: action.y + Math.sin(angle) * action.size,
-      }, bounds, scale, shoeMode ? 0.61 : inkLift + 0.018));
+      }, bounds, scale, inkLift + 0.018));
     }
     lines.push(ring);
     lines.push([
-      pointToThree({ x: action.x, y: action.y - action.size * 0.85 }, bounds, scale, shoeMode ? 0.62 : inkLift + 0.02),
-      pointToThree({ x: action.x + action.size * 0.75, y: action.y + action.size * 0.45 }, bounds, scale, shoeMode ? 0.62 : inkLift + 0.02),
-      pointToThree({ x: action.x - action.size * 0.75, y: action.y + action.size * 0.45 }, bounds, scale, shoeMode ? 0.62 : inkLift + 0.02),
-      pointToThree({ x: action.x, y: action.y - action.size * 0.85 }, bounds, scale, shoeMode ? 0.62 : inkLift + 0.02),
+      pointToThree({ x: action.x, y: action.y - action.size * 0.85 }, bounds, scale, inkLift + 0.02),
+      pointToThree({ x: action.x + action.size * 0.75, y: action.y + action.size * 0.45 }, bounds, scale, inkLift + 0.02),
+      pointToThree({ x: action.x - action.size * 0.75, y: action.y + action.size * 0.45 }, bounds, scale, inkLift + 0.02),
+      pointToThree({ x: action.x, y: action.y - action.size * 0.85 }, bounds, scale, inkLift + 0.02),
     ]);
     return lines;
   }
@@ -2739,7 +2889,7 @@ function actionLines3d(action, bounds, scale, supportId = "none") {
       points.push(pointToThree({
         x: action.cx + Math.cos(angle) * action.radius * progress,
         y: action.cy + Math.sin(angle) * action.radius * progress,
-      }, bounds, scale, shoeMode ? 0.585 : inkLift + 0.012));
+      }, bounds, scale, inkLift + 0.012));
     }
     return [points];
   }
@@ -2779,15 +2929,15 @@ function makeParchmentBase3d(auraRadius, supportId = "none") {
     [paperWidth / 2, -paperDepth / 2],
     [-paperWidth / 2, -paperDepth / 2],
     [-paperWidth / 2, paperDepth / 2],
-  ].map(([x, z]) => new THREE.Vector3(x, shoeMode ? 0.552 : THREE_INK_Y, z));
+  ].map(([x, z]) => new THREE.Vector3(x, shoeMode ? THREE_SHOE_INK_Y : THREE_INK_Y, z));
   group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(corners), edgeMaterial));
 
   for (let index = 1; index <= 3; index += 1) {
     const z = -paperDepth / 2 + (paperDepth / 4) * index;
     const fold = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(-paperWidth * 0.46, shoeMode ? 0.554 : THREE_INK_Y + 0.002, z),
-        new THREE.Vector3(paperWidth * 0.46, shoeMode ? 0.554 : THREE_INK_Y + 0.002, z + Math.sin(index) * 0.015),
+        new THREE.Vector3(-paperWidth * 0.46, shoeMode ? THREE_SHOE_INK_Y + 0.002 : THREE_INK_Y + 0.002, z),
+        new THREE.Vector3(paperWidth * 0.46, shoeMode ? THREE_SHOE_INK_Y + 0.002 : THREE_INK_Y + 0.002, z + Math.sin(index) * 0.015),
       ]),
       new THREE.LineBasicMaterial({ color: 0xd1bd92, transparent: true, opacity: 0.32 }),
     );
@@ -2810,47 +2960,99 @@ function makeSupportProp3d(supportId, auraRadius) {
   const inkMaterial = new THREE.MeshBasicMaterial({ color: 0x201a16 });
 
   if (supportId === "shoe") {
-    const shoeLength = 0.29;
-    const shoeWidth = 0.105;
-    const soleY = 0.675;
-    const paperY = 0.646;
+    const shoeLength = 0.31;
+    const shoeWidth = 0.112;
+    const soleHeight = 0.026;
+    const paperY = THREE_SHOE_PAPER_Y + 0.002;
+    const soleBottomY = paperY + 0.005;
+    const soleY = soleBottomY + soleHeight / 2;
     group.userData.kind = "shoe";
     group.userData.baseY = 0;
+    group.userData.soleBottomY = soleBottomY;
 
     const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.29, 48), shadowMaterial);
     shadow.rotation.x = -Math.PI / 2;
-    shadow.position.set(0, 0.505, 0.02);
+    shadow.position.set(0, THREE_TABLE_SURFACE_Y + 0.002, 0.02);
     shadow.scale.z = 0.42;
     group.add(shadow);
+
+    const makeProfileMesh = (shape, width, material, bevelSize = 0.006) => {
+      const geometry = new THREE.ExtrudeGeometry(shape, {
+        depth: width,
+        bevelEnabled: true,
+        bevelSegments: 3,
+        bevelSize,
+        bevelThickness: bevelSize * 0.75,
+        curveSegments: 18,
+        steps: 1,
+      });
+      geometry.translate(0, 0, -width / 2);
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.rotation.y = Math.PI / 2;
+      return mesh;
+    };
+
+    const soleShape = new THREE.Shape();
+    soleShape.moveTo(-shoeLength * 0.48, 0);
+    soleShape.lineTo(shoeLength * 0.4, 0);
+    soleShape.quadraticCurveTo(shoeLength * 0.52, soleHeight * 0.12, shoeLength * 0.5, soleHeight * 0.72);
+    soleShape.quadraticCurveTo(shoeLength * 0.34, soleHeight, 0, soleHeight);
+    soleShape.lineTo(-shoeLength * 0.48, soleHeight * 0.92);
+    soleShape.closePath();
+
+    const upperShape = new THREE.Shape();
+    upperShape.moveTo(-shoeLength * 0.42, 0);
+    upperShape.lineTo(shoeLength * 0.38, 0);
+    upperShape.quadraticCurveTo(shoeLength * 0.5, 0.012, shoeLength * 0.46, 0.055);
+    upperShape.quadraticCurveTo(shoeLength * 0.28, 0.092, shoeLength * 0.02, 0.078);
+    upperShape.quadraticCurveTo(-shoeLength * 0.18, 0.07, -shoeLength * 0.3, 0.12);
+    upperShape.lineTo(-shoeLength * 0.42, 0.1);
+    upperShape.closePath();
 
     for (const side of [-1, 1]) {
       const shoe = new THREE.Group();
       const x = side * 0.075;
-      const sole = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth, 0.026, shoeLength), soleMaterial);
-      sole.position.set(x, soleY, 0);
-      const toe = new THREE.Mesh(new THREE.SphereGeometry(shoeWidth * 0.58, 32, 18), clothMaterial);
-      toe.scale.set(0.92, 0.46, 1.18);
-      toe.position.set(x, soleY + 0.032, -shoeLength * 0.27);
-      const instep = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.82, 0.055, shoeLength * 0.34), clothMaterial);
-      instep.position.set(x, soleY + 0.052, shoeLength * 0.05);
-      const heel = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.92, 0.064, shoeLength * 0.25), soleMaterial);
-      heel.position.set(x, soleY + 0.048, shoeLength * 0.33);
-      const leg = new THREE.Mesh(new THREE.CylinderGeometry(shoeWidth * 0.26, shoeWidth * 0.31, 0.24, 18), soleMaterial);
-      leg.position.set(x, soleY + 0.2, shoeLength * 0.38);
+      const sole = makeProfileMesh(soleShape, shoeWidth, soleMaterial, 0.004);
+      sole.position.set(x, soleBottomY, 0);
+      const upper = makeProfileMesh(upperShape, shoeWidth * 0.82, clothMaterial, 0.006);
+      upper.position.set(x, soleY + soleHeight * 0.38, 0);
+
+      const heel = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.82, 0.086, shoeLength * 0.2), clothMaterial);
+      heel.position.set(x, soleY + 0.058, shoeLength * 0.35);
+      heel.rotation.x = -0.08;
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(shoeWidth * 0.32, 0.009, 10, 40), soleMaterial);
+      collar.rotation.x = Math.PI / 2;
+      collar.scale.z = 0.78;
+      collar.position.set(x, soleY + 0.105, shoeLength * 0.34);
+      const tongue = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.53, 0.012, shoeLength * 0.29), clothMaterial);
+      tongue.position.set(x, soleY + 0.091, shoeLength * 0.05);
+      tongue.rotation.x = -0.23;
       const cuff = new THREE.Mesh(new THREE.TorusGeometry(shoeWidth * 0.43, 0.008, 10, 36), seamMaterial);
       cuff.rotation.x = Math.PI / 2;
-      cuff.scale.x = 0.9;
-      cuff.position.set(x, soleY + 0.325, shoeLength * 0.38);
+      cuff.scale.set(0.82, 0.76, 0.82);
+      cuff.position.set(x, soleY + 0.108, shoeLength * 0.34);
       const strap = new THREE.Mesh(new THREE.TorusGeometry(shoeWidth * 0.42, 0.006, 8, 42), soleMaterial);
       strap.rotation.x = Math.PI / 2;
-      strap.scale.set(1.0, 0.46, 0.3);
-      strap.position.set(x, soleY + 0.082, -shoeLength * 0.02);
+      strap.scale.set(0.94, 0.48, 0.28);
+      strap.position.set(x, soleY + 0.079, -shoeLength * 0.05);
 
       for (let index = 0; index < 3; index += 1) {
-        const stitch = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.46, 0.005, 0.006), seamMaterial);
-        stitch.position.set(x + side * 0.004, soleY + 0.095, -shoeLength * (0.22 - index * 0.13));
-        stitch.rotation.y = side * 0.36;
-        shoe.add(stitch);
+        const lace = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.62, 0.005, 0.009), seamMaterial);
+        lace.position.set(x, soleY + 0.096 + index * 0.003, -shoeLength * (0.12 - index * 0.105));
+        lace.rotation.y = (index % 2 === 0 ? 1 : -1) * 0.18;
+        shoe.add(lace);
+        for (const eyeletSide of [-1, 1]) {
+          const eyelet = new THREE.Mesh(new THREE.TorusGeometry(0.006, 0.0018, 6, 18), seamMaterial);
+          eyelet.rotation.x = Math.PI / 2;
+          eyelet.position.set(x + eyeletSide * shoeWidth * 0.32, soleY + 0.097, -shoeLength * (0.12 - index * 0.105));
+          shoe.add(eyelet);
+        }
+      }
+
+      for (let index = 0; index < 5; index += 1) {
+        const tread = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.74, 0.004, 0.012), seamMaterial);
+        tread.position.set(x, soleBottomY - 0.001, -shoeLength * 0.31 + index * shoeLength * 0.155);
+        shoe.add(tread);
       }
 
       const paperPatch = new THREE.Mesh(
@@ -2869,7 +3071,7 @@ function makeSupportProp3d(supportId, auraRadius) {
       const runeCross = new THREE.Mesh(new THREE.BoxGeometry(shoeWidth * 0.58, 0.004, 0.004), inkMaterial);
       runeCross.position.set(x, paperY + 0.007, -shoeLength * 0.14);
 
-      shoe.add(sole, toe, instep, heel, leg, cuff, strap, paperPatch, runeRing, runeStroke, runeCross);
+      shoe.add(sole, upper, heel, collar, tongue, cuff, strap, paperPatch, runeRing, runeStroke, runeCross);
       group.add(shoe);
     }
 
@@ -3111,6 +3313,8 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   const crystalMaterial = new THREE.MeshStandardMaterial({ color: 0x8f85bd, roughness: 0.38, transparent: true, opacity: 0.62 });
   const shoeXs = [-0.075, 0.075];
   const baseY = supportProp.userData.baseY || 0;
+  const soleBottomY = supportProp.userData.soleBottomY || THREE_SHOE_PAPER_Y + 0.005;
+  const deskEffectY = THREE_TABLE_SURFACE_Y + 0.004;
 
   if (
     has("propulsion verticale") ||
@@ -3128,7 +3332,10 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
     addAnimatedObject(group, supportProp, (object, elapsed) => {
       let offset = 0;
       if (has("socle de terre montant")) {
-        offset = 0.055 + Math.sin(elapsed * 1.6) * 0.012;
+        offset = earthMoundPose(spellProgress3d(elapsed), {
+          tableY: THREE_TABLE_SURFACE_Y,
+          soleBottomY,
+        }).shoeOffsetY;
       } else if (has("explosion de feu")) {
         offset = Math.max(0, Math.sin(elapsed * 2.2)) * 0.05;
       } else if (has("coussin d'eau rebondissant") || has("rebonds repetes") || has("bonds instables") || has("flottement court sous semelle")) {
@@ -3143,7 +3350,7 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   if (has("table mouillee") || has("coussin d'eau rebondissant") || has("jets d'eau sous semelle")) {
     const puddle = new THREE.Mesh(new THREE.CircleGeometry(has("table mouillee") ? 0.34 : 0.22, 64), waterMaterial.clone());
     puddle.rotation.x = -Math.PI / 2;
-    puddle.position.y = 0.515;
+    puddle.position.y = deskEffectY;
     puddle.scale.z = has("jets d'eau sous semelle") ? 0.42 : 0.34;
     addAnimatedObject(group, puddle, (object, elapsed) => {
       const pulse = 1 + Math.sin(elapsed * 2.6) * 0.045;
@@ -3155,9 +3362,9 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   if (has("coussin d'eau rebondissant")) {
     const cushion = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.01, 12, 72), waterMaterial.clone());
     cushion.rotation.x = Math.PI / 2;
-    cushion.position.y = 0.585;
+    cushion.position.y = soleBottomY - 0.002;
     addAnimatedObject(group, cushion, (object, elapsed) => {
-      object.position.y = 0.58 + Math.sin(elapsed * 3.8) * 0.018;
+      object.position.y = soleBottomY - 0.004 + Math.sin(elapsed * 3.8) * 0.01;
       object.scale.setScalar(1 + Math.sin(elapsed * 4.2) * 0.08);
       object.material.opacity = 0.32 + Math.sin(elapsed * 3.5) * 0.08;
     });
@@ -3166,12 +3373,12 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   if (has("jets d'eau sous semelle") || has("jets de feu sous semelle")) {
     for (const x of shoeXs) {
       const jetMaterial = has("jets d'eau sous semelle") ? waterMaterial.clone() : fireMaterial.clone();
-      const jet = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.028, 0.28, 14), jetMaterial);
-      jet.position.set(x, 0.55, -0.04);
+      const jet = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.028, 0.12, 14), jetMaterial);
+      jet.position.set(x, deskEffectY + 0.055, -0.04);
       addAnimatedObject(group, jet, (object, elapsed) => {
         const pulse = 0.75 + Math.abs(Math.sin(elapsed * 6.5 + x * 10)) * 0.45;
         object.scale.set(1, pulse, 1);
-        object.position.y = 0.53 + pulse * 0.035;
+        object.position.y = deskEffectY + 0.04 + pulse * 0.018;
         object.material.opacity = has("jets d'eau sous semelle") ? 0.34 + pulse * 0.18 : 0.44 + pulse * 0.24;
       });
     }
@@ -3182,8 +3389,8 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
       const x = shoeXs[index % 2] + (index < 4 ? -0.018 : 0.018);
       const z = -0.08 + (index % 4) * 0.045;
       const line = addLine([
-        new THREE.Vector3(x, 0.52, z),
-        new THREE.Vector3(x + Math.sin(index) * 0.018, 0.78, z - 0.025),
+        new THREE.Vector3(x, deskEffectY, z),
+        new THREE.Vector3(x + Math.sin(index) * 0.018, deskEffectY + 0.28, z - 0.025),
       ], 0x9cc9bd, 0.62);
       if (line) {
         line.material = windMaterial.clone();
@@ -3196,19 +3403,29 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   }
 
   if (has("socle de terre montant")) {
-    const column = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 0.24, 18), earthMaterial);
-    column.position.set(0, 0.61, -0.02);
+    const column = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.23, 1, 24), earthMaterial);
+    column.position.set(0, THREE_TABLE_SURFACE_Y + 0.01, -0.02);
     addAnimatedObject(group, column, (object, elapsed) => {
-      const height = 0.16 + Math.abs(Math.sin(elapsed * 1.7)) * 0.13;
-      object.scale.y = height / 0.24;
-      object.position.y = 0.51 + height / 2;
+      const pose = earthMoundPose(spellProgress3d(elapsed), {
+        tableY: THREE_TABLE_SURFACE_Y,
+        soleBottomY,
+      });
+      object.scale.y = pose.height;
+      object.position.y = pose.centerY;
     });
+    for (let index = 0; index < 9; index += 1) {
+      const angle = (index / 9) * Math.PI * 2;
+      const stone = new THREE.Mesh(new THREE.DodecahedronGeometry(0.025 + (index % 3) * 0.007, 0), earthMaterial.clone());
+      stone.position.set(Math.cos(angle) * 0.17, THREE_TABLE_SURFACE_Y + 0.018, -0.02 + Math.sin(angle) * 0.1);
+      stone.rotation.set(index * 0.37, index * 0.61, index * 0.19);
+      group.add(stone);
+    }
   }
 
   if (has("brulure lente") || has("explosion de feu")) {
     const scorch = new THREE.Mesh(new THREE.CircleGeometry(has("explosion de feu") ? 0.28 : 0.22, 44), scorchMaterial);
     scorch.rotation.x = -Math.PI / 2;
-    scorch.position.y = 0.512;
+    scorch.position.y = deskEffectY;
     scorch.scale.z = 0.52;
     addAnimatedObject(group, scorch, (object, elapsed) => {
       object.material.opacity = has("explosion de feu") ? 0.18 + Math.max(0, Math.sin(elapsed * 2.8)) * 0.24 : 0.22 + Math.sin(elapsed * 1.6) * 0.04;
@@ -3218,10 +3435,10 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
       const spark = new THREE.Mesh(new THREE.SphereGeometry(0.012 + (index % 3) * 0.003, 8, 6), fireMaterial.clone());
       const angle = (index / 10) * Math.PI * 2;
       const radius = 0.08 + (index % 4) * 0.035;
-      spark.position.set(Math.cos(angle) * radius, 0.56, Math.sin(angle) * radius);
+      spark.position.set(Math.cos(angle) * radius, deskEffectY + 0.04, Math.sin(angle) * radius);
       addAnimatedObject(group, spark, (object, elapsed) => {
         const rise = (elapsed * (0.08 + index * 0.006)) % 0.22;
-        object.position.y = 0.54 + rise;
+        object.position.y = deskEffectY + 0.025 + rise;
         object.material.opacity = Math.max(0, 0.7 - rise * 2.6);
       });
     }
@@ -3229,7 +3446,7 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
 
   if (has("explosion de feu")) {
     const blast = new THREE.Mesh(new THREE.SphereGeometry(0.12, 24, 16), fireMaterial.clone());
-    blast.position.set(0, 0.66, -0.02);
+    blast.position.set(0, deskEffectY + 0.12, -0.02);
     addAnimatedObject(group, blast, (object, elapsed) => {
       const cycle = (elapsed * 0.75) % 1;
       const scale = 0.35 + cycle * 2.2;
@@ -3239,7 +3456,7 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   }
 
   if (has("halo de guidage sous semelle")) {
-    const halo = circleLine(0.24, 0.56, 0xd7a63e, 0.55, 128);
+    const halo = circleLine(0.24, deskEffectY + 0.006, 0xd7a63e, 0.55, 128);
     addAnimatedObject(group, halo, (object, elapsed) => {
       object.rotation.y = elapsed * 0.8;
       object.material.opacity = 0.38 + Math.sin(elapsed * 2.2) * 0.14;
@@ -3249,7 +3466,7 @@ function addShoeSupportEffects3d(group, supportProp, effects, elementName, eleme
   if (has("patins cristallins")) {
     for (const x of shoeXs) {
       const shard = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.12, 5), crystalMaterial.clone());
-      shard.position.set(x, 0.55, -0.04);
+      shard.position.set(x, soleBottomY - 0.006, -0.04);
       shard.rotation.x = Math.PI;
       addAnimatedObject(group, shard, (object, elapsed) => {
         object.rotation.y = elapsed * 1.2 + x;
@@ -3879,9 +4096,9 @@ function rebuildThreeSpell() {
   if (supportProp) {
     group.add(supportProp);
   }
-  group.add(circleLine(auraRadius, shoeMode ? 0.565 : THREE_INK_Y, elementColor, 0.95, 192));
-  group.add(circleLine(auraRadius * 1.16, shoeMode ? 0.548 : THREE_INK_Y + 0.006, elementColor, 0.5, 192));
-  group.add(circleLine(auraRadius * 1.35, shoeMode ? 0.536 : THREE_INK_Y + 0.011, elementColor, 0.28, 192));
+  group.add(circleLine(auraRadius, shoeMode ? THREE_SHOE_INK_Y : THREE_INK_Y, elementColor, 0.95, 192));
+  group.add(circleLine(auraRadius * 1.16, shoeMode ? THREE_SHOE_INK_Y + 0.006 : THREE_INK_Y + 0.006, elementColor, 0.5, 192));
+  group.add(circleLine(auraRadius * 1.35, shoeMode ? THREE_SHOE_INK_Y + 0.011 : THREE_INK_Y + 0.011, elementColor, 0.28, 192));
   const manifestationStartIndex = group.children.length;
   addElementBaseEffect3d(group, element.name, effects, auraRadius, elementColor, model, supportId);
   addShoeSupportEffects3d(group, supportProp, effects, element.name, elementColor);
@@ -4107,12 +4324,16 @@ function rebuildThreeSpell() {
   threeView.scene.add(group);
 }
 
-function renderThreeView() {
+function renderThreeView(timestamp = performance.now()) {
   if (!threeView.renderer || view3dPanel.hidden) {
     return;
   }
 
   threeView.animationFrame = requestAnimationFrame(renderThreeView);
+  if (timestamp - threeView.lastRenderAt < 1000 / 30) {
+    return;
+  }
+  threeView.lastRenderAt = timestamp;
   if (state.activeSpell && performance.now() - state.activeSpell.startedAt > state.activeSpell.durationMs) {
     state.activeSpell = null;
     if (threeView.spellGroup) {
@@ -4133,6 +4354,7 @@ function open3dView() {
   rebuildThreeSpell();
   applyThreeCamera(threeView.environment || "interior");
   cancelAnimationFrame(threeView.animationFrame);
+  threeView.lastRenderAt = 0;
   renderThreeView();
 }
 
@@ -4145,6 +4367,10 @@ function setSymbolDrawer(open) {
   setOpenDrawer(open ? "symbols" : null);
 }
 
+function setPlacementDrawer(open) {
+  setOpenDrawer(open ? "placement" : null);
+}
+
 function setDetailsDrawer(open) {
   setOpenDrawer(open ? "details" : null);
 }
@@ -4155,15 +4381,22 @@ function setSupportDrawer(open) {
 
 function setOpenDrawer(drawer) {
   const symbolsOpen = drawer === "symbols";
+  const placementOpen = drawer === "placement";
   const detailsOpen = drawer === "details";
   const supportOpen = drawer === "support";
+  if (!placementOpen && state.symbolDrag) {
+    cancelSymbolDrag();
+  }
   document.body.classList.toggle("symbols-open", symbolsOpen);
+  document.body.classList.toggle("placement-open", placementOpen);
   document.body.classList.toggle("details-open", detailsOpen);
   document.body.classList.toggle("support-open", supportOpen);
   symbolToggleButton?.setAttribute("aria-expanded", String(symbolsOpen));
+  placementToggleButton?.setAttribute("aria-expanded", String(placementOpen));
   detailsToggleButton?.setAttribute("aria-expanded", String(detailsOpen));
   supportToggleButton?.setAttribute("aria-expanded", String(supportOpen));
   symbolDrawer?.setAttribute("aria-hidden", String(!symbolsOpen));
+  placementDrawer?.setAttribute("aria-hidden", String(!placementOpen));
   detailsDrawer?.setAttribute("aria-hidden", String(!detailsOpen));
   supportDrawer?.setAttribute("aria-hidden", String(!supportOpen));
   render();
@@ -5711,8 +5944,8 @@ function drawMeasureCounter(width, height) {
   const bounds = screenBounds(logicalBounds, width, height);
   const support = currentSupport();
   const sizeIssue = activationSizeIssue(diameter);
-  const topLabel = "Diametre estime";
-  const bottomLabel = support.id === "none" ? formatCircleDiameter(diameter) : `${formatCircleDiameter(diameter)} | ${support.short}`;
+  const topLabel = t("atelier.estimatedDiameter");
+  const bottomLabel = support.id === "none" ? formatCircleDiameter(diameter) : `${formatCircleDiameter(diameter)} | ${supportDisplayName(support, true)}`;
   const paddingX = 11;
   const paddingY = 8;
   const badgeHeight = 48;
@@ -5763,6 +5996,55 @@ function drawMeasureCounter(width, height) {
   ctx.restore();
 }
 
+function selectedGlyph() {
+  const action = state.actions[state.selectedGlyphIndex];
+  return action?.type === "glyph" ? action : null;
+}
+
+function updateSelectionControls() {
+  const action = selectedGlyph();
+  state.selectedGlyphIndex = action ? state.selectedGlyphIndex : null;
+  if (shrinkSelectionButton) {
+    shrinkSelectionButton.disabled = !action || action.size <= 12;
+  }
+  if (growSelectionButton) {
+    growSelectionButton.disabled = !action || action.size >= 120;
+  }
+}
+
+function drawSelectedGlyph() {
+  if (state.exporting) {
+    return;
+  }
+  const action = selectedGlyph();
+  if (!action) {
+    return;
+  }
+
+  const halfSize = action.size * 1.18;
+  ctx.save();
+  ctx.translate(action.x, action.y);
+  ctx.rotate(action.rotation || 0);
+  ctx.strokeStyle = colors.gold;
+  ctx.fillStyle = colors.paper;
+  ctx.lineWidth = visibleLineWidth(2);
+  ctx.setLineDash([visibleLineWidth(7), visibleLineWidth(5)]);
+  ctx.strokeRect(-halfSize, -halfSize, halfSize * 2, halfSize * 2);
+  ctx.setLineDash([]);
+  for (const [x, y] of [
+    [-halfSize, -halfSize],
+    [halfSize, -halfSize],
+    [halfSize, halfSize],
+    [-halfSize, halfSize],
+  ]) {
+    ctx.beginPath();
+    ctx.arc(x, y, visibleLineWidth(4), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function render() {
   const { width, height } = canvasSize();
   ctx.clearRect(0, 0, width, height);
@@ -5770,7 +6052,7 @@ function render() {
   ctx.fillRect(0, 0, width, height);
   drawWritingGrid(width, height);
 
-  const emptyCanvas = state.actions.length === 0 && !state.currentAction && !state.preview;
+  const emptyCanvas = !state.exporting && state.actions.length === 0 && !state.currentAction && !state.preview;
   if (emptyCanvas) {
     drawGuide(width, height);
   }
@@ -5784,18 +6066,21 @@ function render() {
     drawAction(action);
   }
 
-  if (state.currentAction) {
+  if (state.currentAction && !state.exporting) {
     drawAction(state.currentAction);
   }
 
-  if (state.preview) {
+  if (state.preview && !state.exporting) {
     drawAction(state.preview, true);
   }
 
+  drawSelectedGlyph();
   drawActiveAura(width, height);
   drawActivation(width, height);
   ctx.restore();
-  drawMeasureCounter(width, height);
+  if (!state.exporting) {
+    drawMeasureCounter(width, height);
+  }
 }
 
 function currentElementData() {
@@ -5875,6 +6160,26 @@ function createAction(type, start, point) {
   return null;
 }
 
+function recordHistory() {
+  state.undoStack.push(cloneActions(state.actions));
+  if (state.undoStack.length > 100) {
+    state.undoStack.shift();
+  }
+  state.redoStack = [];
+}
+
+function restoreActions(snapshot) {
+  state.actions = cloneActions(snapshot);
+  state.activeSpell = null;
+  state.activation = null;
+  state.selectedGlyphIndex = null;
+  refreshCircleCenter();
+  updateSelectionControls();
+  updateUsedList();
+  updateSpellState();
+  render();
+}
+
 function commitAction(action) {
   if (!action) {
     return;
@@ -5889,8 +6194,8 @@ function commitAction(action) {
     action.boundary = false;
   }
 
+  recordHistory();
   state.actions.push(action);
-  state.redoStack = [];
   state.activeSpell = null;
   if (["circle", "ring", "spiral"].includes(action.type)) {
     state.circleCenter = { x: action.cx, y: action.cy };
@@ -5920,9 +6225,7 @@ function isCompleteSeal(action) {
   return action.seal || action.type === "ring" || (action.type === "circle" && action.closed);
 }
 
-function placeGlyph(point) {
-  const element = currentElementData();
-  const size = 16 + state.intensity * 3;
+function createGlyphAction(element, point, size = 16 + state.intensity * 3) {
   const safePoint = clampPointToDrawingLimit(point, size * 1.1);
   const boundary = primarySpellBounds();
   const center = state.circleCenter || (boundary ? {
@@ -5933,7 +6236,7 @@ function placeGlyph(point) {
   const radial = element.kind === "sign" && Boolean(SIGN_PROFILES[element.name]?.radial);
   const rotation = radial ? radialAngle + Math.PI / 2 : 0;
   const sector = center ? Math.round(((radialAngle + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8 : null;
-  const action = {
+  return {
     type: "glyph",
     label: labels.glyph,
     element: element.name,
@@ -5949,8 +6252,6 @@ function placeGlyph(point) {
     rotation,
     sector,
   };
-  commitAction(action);
-  return action;
 }
 
 function actionBounds(action) {
@@ -6091,13 +6392,188 @@ function hitsAction(point, action) {
   );
 }
 
+function selectGlyphAt(point) {
+  const index = topmostGlyphIndexAtPoint(state.actions, point);
+  state.selectedGlyphIndex = index >= 0 ? index : null;
+  updateSelectionControls();
+  if (index >= 0) {
+    setStatus(t("status.selectionReady", { name: elementDisplayName(state.actions[index].element) }));
+  } else {
+    setStatus(t("status.selectionEmpty"));
+  }
+  render();
+}
+
+function beginSelectionDrag(event, point) {
+  const index = topmostGlyphIndexAtPoint(state.actions, point);
+  state.selectedGlyphIndex = index >= 0 ? index : null;
+  updateSelectionControls();
+  if (index < 0) {
+    state.pointerDown = false;
+    state.selectionDrag = null;
+    setStatus(t("status.selectionEmpty"));
+    render();
+    return;
+  }
+  const action = state.actions[index];
+  state.selectionDrag = {
+    pointerId: event.pointerId,
+    index,
+    snapshot: cloneActions(state.actions),
+    grabOffsetX: action.x - point.x,
+    grabOffsetY: action.y - point.y,
+    startX: action.x,
+    startY: action.y,
+    moved: false,
+  };
+  setStatus(t("status.selectionReady", { name: elementDisplayName(action.element) }));
+  render();
+}
+
+function moveSelectionDrag(point) {
+  const drag = state.selectionDrag;
+  const action = drag ? state.actions[drag.index] : null;
+  if (!drag || action?.type !== "glyph") {
+    return;
+  }
+  const { width, height } = canvasSize();
+  const next = clampGlyphCenter({
+    x: point.x + drag.grabOffsetX,
+    y: point.y + drag.grabOffsetY,
+  }, action.size * 1.18, drawingLimitBounds(width, height));
+  action.x = next.x;
+  action.y = next.y;
+  drag.moved = drag.moved || Math.hypot(action.x - drag.startX, action.y - drag.startY) > 2;
+  state.activeSpell = null;
+  render();
+}
+
+function finishSelectionDrag(point) {
+  const drag = state.selectionDrag;
+  if (!drag) {
+    return;
+  }
+  moveSelectionDrag(point);
+  const action = state.actions[drag.index];
+  state.selectionDrag = null;
+  state.pointerDown = false;
+  state.start = null;
+  if (drag.moved) {
+    state.undoStack.push(drag.snapshot);
+    if (state.undoStack.length > 100) {
+      state.undoStack.shift();
+    }
+    state.redoStack = [];
+    refreshCircleCenter();
+    updateUsedList();
+    updateSpellState();
+    setStatus(t("status.selectionMoved", { name: elementDisplayName(action.element) }));
+  }
+  render();
+}
+
+function cancelSelectionDrag(restore = false) {
+  const drag = state.selectionDrag;
+  if (!drag) {
+    return;
+  }
+  if (restore && drag.moved) {
+    state.actions = cloneActions(drag.snapshot);
+  }
+  state.selectionDrag = null;
+  state.pointerDown = false;
+  state.start = null;
+  updateSelectionControls();
+  render();
+}
+
+function deleteSelectedGlyph() {
+  const action = selectedGlyph();
+  if (!action) {
+    return false;
+  }
+  const name = elementDisplayName(action.element);
+  recordHistory();
+  state.actions.splice(state.selectedGlyphIndex, 1);
+  state.selectedGlyphIndex = null;
+  state.activeSpell = null;
+  refreshCircleCenter();
+  updateSelectionControls();
+  updateUsedList();
+  updateSpellState();
+  setStatus(t("status.selectionDeleted", { name }));
+  render();
+  return true;
+}
+
+function resizeSelectedGlyph(direction) {
+  const action = selectedGlyph();
+  if (!action) {
+    setStatus("Fais un clic droit sur un symbole avant de changer sa taille.");
+    return;
+  }
+
+  const nextSize = resizeGlyphSize(action.size, direction);
+  if (nextSize === action.size) {
+    updateSelectionControls();
+    return;
+  }
+
+  recordHistory();
+  action.size = nextSize;
+  action.userAdjusted = true;
+  state.activeSpell = null;
+  updateSelectionControls();
+  updateUsedList();
+  updateSpellState();
+  setStatus(action.element + (direction === "grow" ? " agrandi." : " retreci."));
+  render();
+}
+
+function cancelLongPress() {
+  if (!state.longPress) {
+    return;
+  }
+  window.clearTimeout(state.longPress.timer);
+  state.longPress = null;
+}
+
+function armLongPress(event, point) {
+  if (!shouldArmLongPress(event.pointerType, event.button, state.activePointers.size)) {
+    return;
+  }
+  const startScreen = screenPointFromEvent(event);
+  const pointerId = event.pointerId;
+  const timer = window.setTimeout(() => {
+    if (!state.longPress || state.longPress.pointerId !== pointerId) {
+      return;
+    }
+    state.longPress = null;
+    state.pointerDown = false;
+    state.start = null;
+    state.currentAction = null;
+    state.preview = null;
+    if (state.deferredTouchTool?.pointerId === pointerId) {
+      state.deferredTouchTool = null;
+    }
+    selectGlyphAt(point);
+  }, 500);
+  state.longPress = { pointerId, startScreen, timer };
+}
+
 function eraseAt(point) {
   for (let index = state.actions.length - 1; index >= 0; index -= 1) {
     if (hitsAction(point, state.actions[index])) {
+      recordHistory();
       state.actions.splice(index, 1);
-      state.redoStack = [];
+      if (state.selectedGlyphIndex === index) {
+        state.selectedGlyphIndex = null;
+      } else if (state.selectedGlyphIndex > index) {
+        state.selectedGlyphIndex -= 1;
+      }
       state.activeSpell = null;
       refreshCircleCenter();
+      updateSelectionControls();
       updateUsedList();
       updateSpellState();
       setStatus("Trace retiree du parchemin.");
@@ -6108,6 +6584,10 @@ function eraseAt(point) {
 }
 
 function onPointerDown(event) {
+  if (event.button === 2) {
+    event.preventDefault();
+    return;
+  }
   state.activePointers.set(event.pointerId, screenPointFromEvent(event));
   canvas.setPointerCapture(event.pointerId);
 
@@ -6132,6 +6612,21 @@ function onPointerDown(event) {
   state.start = point;
   state.preview = null;
   state.currentAction = null;
+  if (state.tool === "select") {
+    cancelLongPress();
+    beginSelectionDrag(event, point);
+    return;
+  }
+  armLongPress(event, point);
+
+  if (shouldDeferTouchTool(event.pointerType, state.tool)) {
+    state.deferredTouchTool = {
+      pointerId: event.pointerId,
+      startScreen: screenPointFromEvent(event),
+      tool: state.tool,
+    };
+    return;
+  }
 
   if (state.tool === "free") {
     state.currentAction = {
@@ -6144,13 +6639,31 @@ function onPointerDown(event) {
       points: [point],
     };
   } else if (state.tool === "glyph") {
-    state.currentAction = placeGlyph(point);
+    state.currentAction = createGlyphAction(currentElementData(), point);
   } else if (state.tool === "eraser") {
     eraseAt(point);
   }
 }
 
 function onPointerMove(event) {
+  const deferredTouch = state.deferredTouchTool?.pointerId === event.pointerId
+    ? state.deferredTouchTool
+    : null;
+  const currentScreen = screenPointFromEvent(event);
+  const movedBeyondLongPress = Boolean(
+    deferredTouch && distance(currentScreen, deferredTouch.startScreen) > 8
+  );
+  if (state.longPress?.pointerId === event.pointerId) {
+    if (distance(currentScreen, state.longPress.startScreen) > 8) {
+      cancelLongPress();
+    }
+  }
+  if (movedBeyondLongPress) {
+    state.deferredTouchTool = null;
+    if (deferredTouch.tool === "glyph") {
+      state.currentAction = createGlyphAction(currentElementData(), state.start);
+    }
+  }
   if (state.activePointers.has(event.pointerId)) {
     state.activePointers.set(event.pointerId, screenPointFromEvent(event));
   }
@@ -6159,12 +6672,18 @@ function onPointerMove(event) {
     return;
   }
 
+  if (deferredTouch && !movedBeyondLongPress) {
+    return;
+  }
+
   if (!state.pointerDown) {
     return;
   }
 
   const point = clampPointToDrawingLimit(pointFromEvent(event));
-  if (state.tool === "free" && state.currentAction) {
+  if (state.tool === "select" && state.selectionDrag?.pointerId === event.pointerId) {
+    moveSelectionDrag(point);
+  } else if (state.tool === "free" && state.currentAction) {
     state.currentAction.points.push(point);
     render();
   } else if (state.tool === "glyph" && state.currentAction) {
@@ -6192,11 +6711,28 @@ function onPointerMove(event) {
 }
 
 function onPointerUp(event) {
+  const deferredTouch = state.deferredTouchTool?.pointerId === event.pointerId
+    ? state.deferredTouchTool
+    : null;
+  cancelLongPress();
+  if (deferredTouch) {
+    state.deferredTouchTool = null;
+    if (deferredTouch.tool === "glyph") {
+      state.currentAction = createGlyphAction(currentElementData(), state.start);
+    } else if (deferredTouch.tool === "eraser") {
+      eraseAt(clampPointToDrawingLimit(pointFromEvent(event)));
+    }
+  }
   state.activePointers.delete(event.pointerId);
   if (state.panGesture) {
     if (state.activePointers.size < 2) {
       state.panGesture = null;
     }
+    return;
+  }
+
+  if (state.selectionDrag?.pointerId === event.pointerId) {
+    finishSelectionDrag(clampPointToDrawingLimit(pointFromEvent(event)));
     return;
   }
 
@@ -6217,8 +6753,7 @@ function onPointerUp(event) {
   } else if (tool === "glyph" && state.currentAction) {
     const action = state.currentAction;
     state.currentAction = null;
-    updateUsedList();
-    updateSpellState();
+    commitAction(action);
     setStatus(action.userAdjusted
       ? `${action.element}: taille et inclinaison enregistrees.`
       : `${action.element}: orientation radiale equilibree.`);
@@ -6226,6 +6761,25 @@ function onPointerUp(event) {
     commitAction(createAction(tool, state.start, point));
   }
 
+  state.start = null;
+  render();
+}
+
+function onPointerCancel(event) {
+  cancelLongPress();
+  if (state.selectionDrag?.pointerId === event.pointerId) {
+    cancelSelectionDrag(true);
+  }
+  if (state.deferredTouchTool?.pointerId === event.pointerId) {
+    state.deferredTouchTool = null;
+  }
+  state.activePointers.delete(event.pointerId);
+  if (state.activePointers.size < 2) {
+    state.panGesture = null;
+  }
+  state.pointerDown = false;
+  state.currentAction = null;
+  state.preview = null;
   state.start = null;
   render();
 }
@@ -6244,6 +6798,7 @@ function updateToolButtons() {
     button.classList.toggle("is-active", isActive);
     button.setAttribute("aria-pressed", String(isActive));
   }
+  canvas.classList.toggle("is-select-tool", state.tool === "select");
 }
 
 function elementIconMarkup(element) {
@@ -6255,17 +6810,21 @@ function elementIconMarkup(element) {
   return `<span class="symbol-rune">${element.rune}</span>`;
 }
 
-function renderInkList() {
-  inkList.innerHTML = "";
+function symbolGroups() {
   const signsByRole = (roles) => elements.filter((element) => {
     return element.kind === "sign" && roles.includes(SIGN_PROFILES[element.name]?.role);
   });
-  const groups = [
-    ["Sigils centraux", elements.filter((element) => element.kind === "sigil")],
-    ["Forme et portee", signsByRole(["form", "scope", "supply"])],
-    ["Mouvement et cible", signsByRole(["motion", "target"])],
-    ["Etat et relations", signsByRole(["state", "relation", "power"])],
+  return [
+    [t("symbols.group.central"), elements.filter((element) => element.kind === "sigil")],
+    [t("symbols.group.form"), signsByRole(["form", "scope", "supply"])],
+    [t("symbols.group.motion"), signsByRole(["motion", "target"])],
+    [t("symbols.group.state"), signsByRole(["state", "relation", "power"])],
   ];
+}
+
+function renderInkList() {
+  inkList.innerHTML = "";
+  const groups = symbolGroups();
 
   for (const [title, groupElements] of groups) {
     const section = document.createElement("section");
@@ -6278,34 +6837,172 @@ function renderInkList() {
     for (const element of groupElements) {
       const grammarProfile = element.kind === "sign" ? SIGN_PROFILES[element.name] : SIGIL_PROFILES[element.name];
       const confidence = element.kind === "sigil"
-        ? "sigil central"
+        ? t("symbols.confidence.central")
         : grammarProfile?.confidence === "high"
-          ? "reference solide"
+          ? t("symbols.confidence.high")
           : grammarProfile?.confidence === "medium"
-            ? "reference partielle"
-            : "interpretation prudente";
+            ? t("symbols.confidence.medium")
+            : t("symbols.confidence.low");
       const button = document.createElement("button");
       button.className = "ink-button";
       button.type = "button";
       button.dataset.symbol = element.name;
-      button.title = grammarProfile?.mechanic || element.meaning;
+      button.title = elementMechanicLabel(element, grammarProfile);
       button.innerHTML = `
         <span class="symbol-icon" style="--symbol-color:${element.color}">${elementIconMarkup(element)}</span>
         <span class="symbol-copy">
-          <span class="symbol-name">${element.name}</span>
+          <span class="symbol-name">${elementDisplayName(element)}</span>
           <small>${confidence}</small>
         </span>
       `;
       button.addEventListener("click", () => {
         state.element = element;
         updateInkSelection();
-        setStatus(`Symbole ${element.name} prepare.`);
+        setStatus(t("status.symbolPrepared", { name: elementDisplayName(element) }));
       });
       section.append(button);
     }
     inkList.append(section);
   }
   updateInkSelection();
+}
+
+function renderPlacementList() {
+  if (!placementList) {
+    return;
+  }
+  placementList.innerHTML = "";
+  for (const [title, groupElements] of symbolGroups()) {
+    const section = document.createElement("section");
+    section.className = "symbol-section";
+    const heading = document.createElement("h3");
+    heading.className = "symbol-section-title";
+    heading.textContent = title;
+    section.append(heading);
+
+    for (const element of groupElements) {
+      const button = document.createElement("button");
+      button.className = "placement-card";
+      button.type = "button";
+      button.dataset.symbol = element.name;
+      button.setAttribute("aria-label", t("symbols.dragToParchment", { name: elementDisplayName(element) }));
+      button.innerHTML =
+        '<span class="symbol-icon" style="--symbol-color:' + element.color + '">' +
+          elementIconMarkup(element) +
+        '</span><span class="symbol-copy"><span class="symbol-name">' +
+          elementDisplayName(element) +
+        '</span><small>' +
+          elementCategoryLabel(element) +
+        '</small></span>';
+      button.addEventListener("pointerdown", (event) => startSymbolDrag(event, element));
+      button.addEventListener("dragstart", (event) => event.preventDefault());
+      button.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") {
+          return;
+        }
+        event.preventDefault();
+        state.element = element;
+        state.tool = "glyph";
+        updateInkSelection();
+        updateToolButtons();
+        setPlacementDrawer(false);
+        setStatus(t("status.symbolClickToPlace", { name: elementDisplayName(element) }));
+      });
+      section.append(button);
+    }
+    placementList.append(section);
+  }
+}
+
+function clientPointInsideRect(clientX, clientY, rect) {
+  return clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
+}
+
+function startSymbolDrag(event, element) {
+  if (event.button !== 0 || state.symbolDrag) {
+    return;
+  }
+  event.preventDefault();
+  cancelLongPress();
+  state.element = element;
+  updateInkSelection();
+  const source = event.currentTarget;
+  source.setPointerCapture?.(event.pointerId);
+  state.symbolDrag = {
+    pointerId: event.pointerId,
+    element,
+    source,
+    size: 16 + state.intensity * 3,
+  };
+  symbolDragGhost.innerHTML =
+    '<span class="symbol-icon" style="--symbol-color:' + element.color + '">' +
+      elementIconMarkup(element) +
+    '</span>';
+  document.body.classList.add("is-dragging-symbol");
+  window.addEventListener("pointermove", moveSymbolDrag, { passive: false });
+  window.addEventListener("pointerup", finishSymbolDrag);
+  window.addEventListener("pointercancel", cancelSymbolDrag);
+  moveSymbolDrag(event);
+  setStatus(t("status.symbolInHand", { name: elementDisplayName(element) }));
+}
+
+function moveSymbolDrag(event) {
+  const drag = state.symbolDrag;
+  if (!drag || event.pointerId !== drag.pointerId) {
+    return;
+  }
+  event.preventDefault();
+  symbolDragGhost.style.left = event.clientX + "px";
+  symbolDragGhost.style.top = event.clientY + "px";
+
+  const canvasRect = canvas.getBoundingClientRect();
+  const drawerRect = placementDrawer?.getBoundingClientRect();
+  const overCanvas = clientPointInsideRect(event.clientX, event.clientY, canvasRect);
+  const overDrawer = drawerRect && clientPointInsideRect(event.clientX, event.clientY, drawerRect);
+  const point = pointFromEvent(event);
+  const { width, height } = canvasSize();
+  const valid = Boolean(
+    overCanvas &&
+    !overDrawer &&
+    canDropGlyph(point, drag.size, drawingLimitBounds(width, height))
+  );
+  state.preview = valid ? createGlyphAction(drag.element, point, drag.size) : null;
+  document.body.classList.toggle("is-valid-drop", valid);
+  render();
+}
+
+function finishSymbolDrag(event) {
+  if (!state.symbolDrag || event.pointerId !== state.symbolDrag.pointerId) {
+    return;
+  }
+  moveSymbolDrag(event);
+  const action = state.preview ? cloneActions([state.preview])[0] : null;
+  const elementName = state.symbolDrag.element.name;
+  cancelSymbolDrag();
+  if (action) {
+    commitAction(action);
+    setStatus(t("status.symbolDropped", { name: elementDisplayName(elementName) }));
+  } else {
+    setStatus(t("status.symbolDropCancelled"));
+  }
+}
+
+function cancelSymbolDrag(event) {
+  const drag = state.symbolDrag;
+  if (!drag || (event?.pointerId !== undefined && event.pointerId !== drag.pointerId)) {
+    return;
+  }
+  if (drag.source?.hasPointerCapture?.(drag.pointerId)) {
+    drag.source.releasePointerCapture(drag.pointerId);
+  }
+  window.removeEventListener("pointermove", moveSymbolDrag);
+  window.removeEventListener("pointerup", finishSymbolDrag);
+  window.removeEventListener("pointercancel", cancelSymbolDrag);
+  state.symbolDrag = null;
+  state.preview = null;
+  symbolDragGhost.innerHTML = "";
+  document.body.classList.remove("is-dragging-symbol", "is-valid-drop");
+  render();
 }
 
 function updateInkSelection() {
@@ -6318,14 +7015,20 @@ function updateInkSelection() {
   const grammarProfile = state.element.kind === "sign" ? SIGN_PROFILES[state.element.name] : SIGIL_PROFILES[state.element.name];
   const observed = SYMBOL_AUDIT.observed.includes(state.element.name);
   const confidence = state.element.kind === "sigil"
-    ? "sigil central"
+    ? t("symbols.confidence.central")
     : grammarProfile?.confidence === "high" && observed
-      ? "forme recoupee"
+      ? t("symbols.confidence.confirmed")
       : grammarProfile?.confidence === "low" || SYMBOL_AUDIT.interpreted.includes(state.element.name)
-        ? "interpretation prudente"
-        : "forme partiellement documentee";
-  const mechanic = grammarProfile?.mechanic || state.element.meaning;
-  inkInfo.textContent = `${state.element.name} (${state.element.rune}) - ${confidence}. ${mechanic} Charge ${chargeLabel}.`;
+        ? t("symbols.confidence.low")
+        : t("symbols.confidence.partial");
+  const mechanic = elementMechanicLabel(state.element, grammarProfile);
+  inkInfo.textContent = t("symbols.info", {
+    name: elementDisplayName(state.element),
+    rune: state.element.rune,
+    confidence,
+    mechanic,
+    charge: chargeLabel,
+  });
 }
 
 function renderSupportList() {
@@ -6338,10 +7041,10 @@ function renderSupportList() {
     button.innerHTML = `
       <span class="support-visual">${supportImageMarkup(support.id)}</span>
       <span class="support-copy">
-        <span class="support-title">${support.name}</span>
+        <span class="support-title">${supportDisplayName(support)}</span>
         <span class="support-meta">
-          <span>${support.target}</span>
-          <span>${support.hint}</span>
+          <span>${supportDisplayTarget(support)}</span>
+          <span>${supportDisplayHint(support)}</span>
         </span>
       </span>
     `;
@@ -6370,14 +7073,14 @@ function updateSupportSelection() {
     button.title = optionIssue ? optionIssue.message : "";
   }
   const issue = supportSizeIssue(diameter, support);
-  supportInfo.textContent = `${support.name}. ${support.target} ${support.hint}${issue ? ` ${issue.message}` : ""}`;
+  supportInfo.textContent = `${supportDisplayName(support)}. ${supportDisplayTarget(support)} ${supportDisplayHint(support)}${issue ? ` ${issue.message}` : ""}`;
 }
 
 function updateUsedList() {
   usedList.innerHTML = "";
   if (state.actions.length === 0) {
     const item = document.createElement("li");
-    item.textContent = "Aucune trace";
+    item.textContent = t("details.noMarks");
     usedList.append(item);
     return;
   }
@@ -6392,23 +7095,23 @@ function updateUsedList() {
       continue;
     }
     const label = action.type === "glyph"
-      ? `${action.kind === "sign" ? "Signe" : "Sigil"}: ${action.element}`
+      ? `${action.kind === "sign" ? t("symbols.category.sign") : t("symbols.category.sigil")}: ${elementDisplayName(action.element)}`
       : action.label;
     counts.set(label, (counts.get(label) || 0) + 1);
   }
   if (recognized) {
-    counts.set(`Sigil central reconnu: ${recognized.element} ${Math.round(recognized.quality)}%`, 1);
+    counts.set(t("details.centralRecognized", { name: elementDisplayName(recognized.element), quality: Math.round(recognized.quality) }), 1);
   } else if (state.recognitionCandidates && state.recognitionCandidates.length > 0) {
     const hint = state.recognitionCandidates
       .filter((candidate) => candidate.score >= 28)
       .map((candidate) => `${candidate.element} ${Math.round(candidate.score)}%`)
       .join(" / ");
     if (hint) {
-      counts.set(`Candidats: ${hint}`, 1);
+      counts.set(t("details.candidates", { list: hint }), 1);
     }
   }
   for (const sign of inferredSigns) {
-    const label = `Signe reconnu: ${sign.element}`;
+    const label = t("details.signRecognized", { name: elementDisplayName(sign.element) });
     counts.set(label, (counts.get(label) || 0) + 1);
   }
 
@@ -6474,7 +7177,7 @@ function spellMetrics() {
 
 function updateSpellState() {
   const metrics = spellMetrics();
-  spellElement.textContent = metrics.element;
+  spellElement.textContent = elementDisplayName(metrics.element);
   spellQuality.textContent = `${metrics.quality}%`;
   spellDuration.textContent = `${Math.round(metrics.duration / 1000)}s`;
   spellStability.textContent = `${metrics.stability}%`;
@@ -6483,7 +7186,7 @@ function updateSpellState() {
   const sizeIssue = activationSizeIssue(metrics.diameter);
   spellDiameter.classList.toggle("is-danger", Boolean(sizeIssue));
   spellDiameter.title = sizeIssue ? `Cercle ${sizeIssue.label} pour etre active. ${sizeIssue.limit}.` : "";
-  spellSupport.textContent = currentSupport().short;
+  spellSupport.textContent = supportDisplayName(currentSupport(), true);
   updateSupportSelection();
 }
 
@@ -6831,45 +7534,40 @@ function activateCircle() {
 }
 
 function undo() {
-  if (state.actions.length === 0) {
-    setStatus("Aucune trace a retirer.");
+  if (state.undoStack.length === 0) {
+    setStatus("Aucune modification a annuler.");
     return;
   }
 
-  const removed = state.actions.pop();
-  state.redoStack.push(removed);
-  state.activeSpell = null;
-  refreshCircleCenter();
-  updateUsedList();
-  updateSpellState();
-  setStatus(`${removed.label} retire du grimoire.`);
-  render();
+  state.redoStack.push(cloneActions(state.actions));
+  restoreActions(state.undoStack.pop());
+  setStatus("Derniere modification annulee.");
 }
 
 function redo() {
   if (state.redoStack.length === 0) {
-    setStatus("Aucune trace a refaire.");
+    setStatus("Aucune modification a retablir.");
     return;
   }
 
-  const restored = state.redoStack.pop();
-  state.actions.push(restored);
-  state.activeSpell = null;
-  refreshCircleCenter();
-  updateUsedList();
-  updateSpellState();
-  setStatus(`${restored.label} restaure.`);
-  render();
+  state.undoStack.push(cloneActions(state.actions));
+  restoreActions(state.redoStack.pop());
+  setStatus("Modification retablie.");
 }
 
 function clearCanvas() {
+  if (state.actions.length > 0) {
+    recordHistory();
+  }
   cancelAnimationFrame(state.animationFrame);
   state.actions = [];
-  state.redoStack = [];
   state.currentAction = null;
   state.preview = null;
+  state.deferredTouchTool = null;
   state.circleCenter = null;
   state.activation = null;
+  state.selectedGlyphIndex = null;
+  updateSelectionControls();
   updateUsedList();
   updateSpellState();
   setStatus("Parchemin vierge.");
@@ -6879,7 +7577,14 @@ function clearCanvas() {
 function saveCanvas() {
   const link = document.createElement("a");
   link.download = "cercle-magique.png";
-  link.href = canvas.toDataURL("image/png");
+  try {
+    state.exporting = true;
+    render();
+    link.href = canvas.toDataURL("image/png");
+  } finally {
+    state.exporting = false;
+    render();
+  }
   link.click();
   setStatus("Planche archivee en PNG.");
 }
@@ -6950,10 +7655,14 @@ saveButton.addEventListener("click", saveCanvas);
 close3dButton.addEventListener("click", close3dView);
 symbolToggleButton?.addEventListener("click", () => setSymbolDrawer(true));
 closeSymbolsButton?.addEventListener("click", () => setSymbolDrawer(false));
+placementToggleButton?.addEventListener("click", () => setPlacementDrawer(true));
+closePlacementButton?.addEventListener("click", () => setPlacementDrawer(false));
 detailsToggleButton?.addEventListener("click", () => setDetailsDrawer(true));
 closeDetailsButton?.addEventListener("click", () => setDetailsDrawer(false));
 supportToggleButton?.addEventListener("click", () => setSupportDrawer(true));
 closeSupportButton?.addEventListener("click", () => setSupportDrawer(false));
+shrinkSelectionButton?.addEventListener("click", () => resizeSelectedGlyph("shrink"));
+growSelectionButton?.addEventListener("click", () => resizeSelectedGlyph("grow"));
 
 document.addEventListener("keydown", (event) => {
   const target = event.target;
@@ -6980,6 +7689,12 @@ document.addEventListener("keydown", (event) => {
     return;
   }
 
+  if ((event.key === "Delete" || event.key === "Backspace") && state.selectedGlyphIndex !== null) {
+    event.preventDefault();
+    deleteSelectedGlyph();
+    return;
+  }
+
   if (event.key === "Escape" && !view3dPanel.hidden) {
     event.preventDefault();
     close3dView();
@@ -6987,7 +7702,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
 
-  if (event.key === "Escape" && (document.body.classList.contains("symbols-open") || document.body.classList.contains("details-open") || document.body.classList.contains("support-open"))) {
+  if (event.key === "Escape" && (document.body.classList.contains("symbols-open") || document.body.classList.contains("placement-open") || document.body.classList.contains("details-open") || document.body.classList.contains("support-open"))) {
     event.preventDefault();
     setOpenDrawer(null);
     setStatus("Ilot ferme.");
@@ -7007,24 +7722,45 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "+" || event.key === "Add") {
     event.preventDefault();
     setCanvasScale(state.canvasScale + 10);
+  } else if (event.key === "Escape" && state.selectedGlyphIndex !== null) {
+    state.selectedGlyphIndex = null;
+    updateSelectionControls();
+    setStatus("Selection retiree.");
+    render();
   } else if (event.key === "Escape") {
     clearCanvas();
   }
 });
 
+canvas.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  cancelLongPress();
+  selectGlyphAt(pointFromEvent(event));
+});
 canvas.addEventListener("pointerdown", onPointerDown);
 canvas.addEventListener("pointermove", onPointerMove);
 canvas.addEventListener("pointerup", onPointerUp);
-canvas.addEventListener("pointercancel", onPointerUp);
+canvas.addEventListener("pointercancel", onPointerCancel);
 canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
 window.addEventListener("resize", resizeCanvas);
 window.addEventListener("resize", resizeThreeView);
 window.visualViewport?.addEventListener("resize", resizeCanvas);
 window.screen.orientation?.addEventListener("change", resizeCanvas);
+window.addEventListener("wha:localechange", () => {
+  renderInkList();
+  renderPlacementList();
+  renderSupportList();
+  updateUsedList();
+  updateSpellState();
+  setStatus(t("status.languageChanged"));
+  render();
+});
 
 renderInkList();
+renderPlacementList();
 renderSupportList();
 updateToolButtons();
+updateSelectionControls();
 updateUsedList();
 updateSpellState();
 if (measureInput) {
@@ -7032,6 +7768,7 @@ if (measureInput) {
 }
 close3dView();
 setSymbolDrawer(false);
+setPlacementDrawer(false);
 setSupportDrawer(false);
 resetCanvasPanToOrigin(false);
 applyCanvasScale();
